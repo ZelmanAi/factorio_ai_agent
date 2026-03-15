@@ -96,8 +96,10 @@
 | `mine_resource` | 手工采集资源 | 资源类型、目标位置、数量 | 实际采集到的数量 |
 | `craft_item` | 手工制作物品 | 物品名称、数量 | 制作是否成功 |
 | `place_entity` | 放置建筑/设备 | 实体类型、位置、朝向 | 放置是否成功 |
-| `connect_entities` | 连接设备（如传送带） | 起点、终点、连接类型 | 连接是否成功 |
+| `connect_entities` | 连接传送带 | 起点坐标、终点坐标、传送带类型 | 连接是否成功 |
 | `configure_recipe` | 设置组装机配方 | 组装机位置、配方名称 | 配置是否成功 |
+| `remove_entity` | 移除/拆除建筑 | 实体位置 | 移除是否成功 |
+| `get_recipe_info` | 查询配方信息 | 配方名称 | 配方所需原料、产出物品、制作时间 |
 
 #### 特殊Tools
 
@@ -160,7 +162,11 @@ class Tool(ABC):
 3. **向玩家展示计划**
    - 显示完整的执行步骤
    - 显示预计耗时
-   - 等待玩家确认或修改
+   - 等待玩家确认、修改或拒绝
+   - **玩家响应处理：**
+     - 确认(y) → 执行计划
+     - 拒绝(n) → 取消任务，返回等待新目标
+     - 修改(edit) → 玩家可以文本描述修改意见，agent重新生成计划
 
 ### 4.2 执行循环
 
@@ -180,16 +186,23 @@ while 目标未完成:
 
 ### 4.3 错误处理策略
 
+**重试策略：**
+- 最多重试3次（可配置：`agent.max_retries`）
+- 重试间隔：指数退避（1秒、2秒、4秒）
+- 单个tool操作超时：30秒
+
 **可自动恢复的错误（重试）：**
-- 资源暂时不足 → 等待或先采集资源
-- 路径被阻挡 → 寻找替代路径
-- 物品栏满 → 清理或存储物品
+- **资源暂时不足** → 调用`scan_resources`查找附近资源，移动到资源点并采集
+- **路径被阻挡** → 暂不实现复杂寻路，简单情况下尝试绕行；复杂情况请求玩家帮助
+- **物品栏满** → 丢弃优先级最低的物品（石头、木材等），或请求玩家帮助清理
+- **RCON连接失败** → 自动重连，最多3次
 
 **需要玩家介入的情况（暂停）：**
 - 遇到敌人攻击（超出当前能力范围）
-- 关键资源完全耗尽且无法获取
-- 多次尝试失败的操作
-- 需要玩家决策的选择（如建造位置冲突）
+- 关键资源完全耗尽且无法获取（扫描半径内无资源）
+- 多次尝试失败的操作（重试3次后仍失败）
+- 需要玩家决策的选择（如建造位置冲突，无法自动选择替代位置）
+- RCON连接持续失败
 
 ### 4.4 进度报告
 
@@ -258,11 +271,17 @@ models:
 agent:
   max_retries: 3
   report_interval: 30  # 秒
+  tool_timeout: 30  # 单个tool操作超时（秒）
+  player_help_timeout: 300  # 等待玩家响应超时（秒），超时后取消任务
 
 logging:
   level: INFO
   file: factorio_agent.log
 ```
+
+**环境变量替换：**
+- 配置文件中的`${VAR_NAME}`会在加载时自动替换为环境变量的值
+- 实现：使用Python的`os.path.expandvars()`或自定义配置加载器
 
 ### 5.2 模型切换
 
@@ -374,9 +393,148 @@ Agent正在分析目标...
 继续下一个目标？(y/n)
 ```
 
-## 7. 状态管理
+### 6.2 玩家介入超时处理
 
-### 7.1 设计原则
+当agent调用`request_player_help`后：
+- 等待玩家响应，超时时间：300秒（可配置）
+- 超时后自动取消当前任务，返回等待新目标状态
+- 显示提示："玩家响应超时，任务已取消"
+
+## 7. RCON实现细节
+
+### 7.1 Factorio Lua API使用
+
+**基础查询命令示例：**
+```lua
+-- 获取玩家状态
+/c rcon.print(game.json_to_string({
+  tick = game.tick,
+  position = {game.player.position.x, game.player.position.y},
+  health = game.player.character.health,
+  inventory = game.player.get_main_inventory().get_contents()
+}))
+
+-- 扫描资源
+/c local resources = {}
+for _, entity in pairs(game.player.surface.find_entities_filtered{
+  area = {{x-radius, y-radius}, {x+radius, y+radius}},
+  type = "resource"
+}) do
+  table.insert(resources, {
+    type = entity.name,
+    position = {entity.position.x, entity.position.y},
+    amount = entity.amount
+  })
+end
+rcon.print(game.json_to_string(resources))
+```
+
+**执行操作命令示例：**
+```lua
+-- 移动玩家
+/c game.player.teleport({x, y})
+
+-- 手工采集（模拟）
+/c game.player.mine_entity(game.player.surface.find_entity(resource_type, {x, y}))
+
+-- 放置建筑
+/c game.player.surface.create_entity{
+  name = entity_type,
+  position = {x, y},
+  direction = direction,
+  force = game.player.force
+}
+```
+
+**依赖说明：**
+- 使用Factorio原生Lua API，不需要额外mod
+- 所有操作通过RCON的`/c`命令执行Lua脚本
+- 返回结果使用`rcon.print()`输出JSON格式数据
+
+### 7.2 RCON客户端实现
+
+**连接管理：**
+- 使用`factorio-rcon` Python库或自实现RCON协议
+- 支持自动重连（最多3次，间隔2秒）
+- 连接池：单个连接，同步执行命令
+
+**命令模板：**
+- `rcon/commands.py`包含所有Lua命令模板
+- 使用Python字符串格式化注入参数
+- 示例：`MOVE_PLAYER_TEMPLATE = "/c game.player.teleport({{x={x}, y={y}}})"`
+
+## 8. LLM计划格式
+
+### 8.1 计划生成Prompt
+
+**System Prompt（简化版）：**
+```
+你是Factorio游戏agent的规划器。根据玩家目标和当前游戏状态，生成详细的执行计划。
+
+可用工具：
+- get_game_state: 获取游戏状态
+- scan_resources: 扫描资源
+- move_player: 移动玩家
+- mine_resource: 采集资源
+- craft_item: 手工制作
+- place_entity: 放置建筑
+- connect_entities: 连接传送带
+- configure_recipe: 设置配方
+- remove_entity: 移除建筑
+- get_recipe_info: 查询配方信息
+
+输出格式（JSON）：
+{
+  "goal": "目标描述",
+  "estimated_time_seconds": 预计耗时,
+  "steps": [
+    {
+      "id": 1,
+      "description": "步骤描述",
+      "tool": "工具名称",
+      "parameters": {"参数名": "参数值"}
+    }
+  ]
+}
+```
+
+**User Prompt示例：**
+```
+目标：生产100个自动化科技包（红瓶）
+
+当前状态：
+- 玩家位置：(0, 0)
+- 物品栏：空
+- 附近资源：铁矿(50, 10)约5000个，铜矿(-30, 20)约3000个
+
+请生成执行计划。
+```
+
+### 8.2 计划验证
+
+**语法验证：**
+- 检查JSON格式是否正确
+- 检查所有tool名称是否存在于工具注册表
+- 检查参数类型是否符合tool的参数schema
+
+**语义验证（基础）：**
+- 检查步骤数量是否合理（1-100步）
+- 检查是否有明显的循环依赖
+- 检查配方依赖是否满足（使用`get_recipe_info`）
+
+**验证失败处理：**
+- 如果验证失败，要求LLM重新生成计划
+- 最多重试3次，失败后请求玩家帮助
+
+### 8.3 计划执行中的动态调整
+
+当执行过程中遇到问题：
+- 轻微偏差（如资源数量不足）→ agent自动调整，插入额外步骤
+- 重大问题（如关键资源缺失）→ 请求玩家帮助或重新规划
+
+## 9. 状态管理
+
+### 9.1 设计原则
 
 采用**无状态设计**：agent不持久化游戏状态，每次决策时通过tools按需查询RCON获取最新状态。
 
@@ -465,18 +623,23 @@ class FactorioAgent:
         return self.execute_tool(decision.tool_name, decision.parameters)
 ```
 
-### 7.4 为什么选择无状态？
+### 9.4 为什么选择无状态？
 
 1. **简化设计** - 不需要状态同步逻辑
 2. **数据准确** - 每次都是最新的游戏状态
 3. **易于调试** - 状态来源单一（RCON查询）
 4. **符合设计原则** - 与前期确定的架构一致
 
-**性能考虑：** 如果RCON查询频繁导致性能问题，可以在tool层面添加短期缓存（5-10秒），但这是实现细节，不影响整体架构。
+**性能考虑：**
+- 如果RCON查询频繁导致性能问题，可以在tool层面添加短期缓存（5-10秒）
+- 缓存策略：LRU缓存，按tool名称+参数哈希作为key
+- 缓存失效：时间过期（5-10秒）或手动清除
+- 哪些查询适合缓存：`get_game_state`（高频）、`scan_resources`（结果短期内不变）
+- 哪些不应缓存：执行类tool的结果（每次都是新的状态变化）
 
-## 8. 项目结构
+## 10. 项目结构
 
-### 8.1 目录结构
+### 10.1 目录结构
 
 ```
 factorio_agent/
@@ -484,11 +647,14 @@ factorio_agent/
 ├── requirements.txt         # Python依赖
 ├── README.md               # 项目说明
 ├── main.py                 # 程序入口
+├── docs/
+│   └── glossary.md         # Factorio术语表
 │
 ├── agent/
 │   ├── __init__.py
 │   ├── core.py             # Agent核心逻辑
-│   └── planner.py          # 目标规划器
+│   ├── planner.py          # 目标规划器
+│   └── validator.py        # 计划验证器
 │
 ├── models/
 │   ├── __init__.py
@@ -518,7 +684,8 @@ factorio_agent/
 └── utils/
     ├── __init__.py
     ├── config.py           # 配置加载
-    └── logger.py           # 日志工具
+    ├── logger.py           # 日志工具
+    └── cache.py            # 缓存工具（LRU缓存）
 ```
 
 ### 8.2 核心类设计
@@ -589,73 +756,145 @@ class ToolResult:
     error: str | None           # 错误信息
 ```
 
-## 9. 测试策略
+## 11. 测试策略
 
-### 9.1 测试方法
+### 11.1 测试方法
 
 **1. Tool单元测试**
 - Mock RCON响应，测试每个tool的逻辑
 - 验证参数校验、错误处理、返回格式
+- 测试覆盖率目标：>80%
 
 **2. RCON集成测试**
 - 连接真实Factorio服务器
 - 测试基本命令执行和状态查询
+- 验证Lua命令模板的正确性
 
 **3. Agent端到端测试**
 - 简单目标测试（如"采集10个铁矿"）
 - 验证完整的目标→计划→执行流程
+- 测试场景：
+  - 成功场景：目标顺利完成
+  - 失败场景：资源不足、位置冲突
+  - 恢复场景：重试成功、玩家介入
 
 **4. 模型对比测试**
 - 同一目标在不同模型下的表现
 - 记录决策质量、执行效率、成本
+- 对比指标：
+  - 计划生成时间
+  - 计划步骤数量
+  - 执行成功率
+  - Token消耗
+  - 总耗时
 
-## 10. 开发计划
+### 11.2 性能基准
 
-### 10.1 开发阶段
+**可接受的性能指标：**
+- Tool执行延迟：<2秒（90%情况）
+- 计划生成时间：<10秒
+- RCON查询延迟：<500ms
+- 端到端任务完成时间：简单任务（如采集资源）<5分钟
+
+### 11.3 测试数据
+
+**测试场景定义：**
+1. **场景1：基础采集** - "采集50个铁矿石"
+2. **场景2：手工制作** - "制作10个铁板"
+3. **场景3：建造设施** - "建造1个石炉"
+4. **场景4：自动化生产** - "生产100个红瓶"（完整流程）
+
+## 12. 开发计划
+
+### 12.1 开发阶段
 
 **Phase 1: 基础设施（1-2周）**
-- RCON客户端实现
-- Tool框架和基础tools（查询类）
-- 配置系统和日志
+- RCON客户端实现和连接管理
+- Tool框架和基础tools（查询类：get_game_state, scan_resources, check_inventory, get_recipe_info）
+- 配置系统（YAML加载、环境变量替换）和日志
+- 单元测试框架搭建
 
 **Phase 2: Agent核心（2-3周）**
-- 模型抽象层和provider实现
-- Agent核心逻辑（目标→计划→执行）
-- CLI界面
+- 模型抽象层和provider实现（Anthropic, OpenAI优先）
+- Agent核心逻辑（目标→计划→执行循环）
+- 计划生成和验证
+- CLI界面（基础版）
 
 **Phase 3: 执行能力（2-3周）**
-- 执行类tools实现
-- 错误处理和重试逻辑
-- 玩家介入机制
+- 执行类tools实现（move_player, mine_resource, craft_item, place_entity, remove_entity）
+- 错误处理和重试逻辑（指数退避）
+- 玩家介入机制（request_player_help, 超时处理）
+- 端到端测试
 
 **Phase 4: 优化和扩展（持续）**
 - 性能优化（缓存、并发）
-- 新tools添加
+- 高级tools（connect_entities, configure_recipe）
 - 模型效果调优
+- 更多provider支持（Google, Ollama）
 
-### 10.2 部署要求
+### 12.2 部署要求
 
 **环境准备：**
 - Python 3.10+
-- Factorio服务器（启用RCON）
+- Factorio服务器（启用RCON，配置密码）
 - API密钥（Anthropic/OpenAI/Google等）
 
 **配置步骤：**
 1. 安装依赖：`pip install -r requirements.txt`
 2. 配置config.yaml（RCON地址、模型选择）
-3. 设置环境变量（API密钥）
-4. 启动：`python main.py`
+3. 设置环境变量（API密钥）：
+   ```bash
+   export ANTHROPIC_API_KEY=your_key
+   export OPENAI_API_KEY=your_key
+   ```
+4. 启动Factorio服务器并启用RCON
+5. 启动agent：`python main.py`
 
-## 11. 风险和限制
+**启动时验证：**
+- 配置文件格式正确性
+- 环境变量是否设置
+- RCON连接是否成功
+- 选定的模型provider是否可用
 
-### 11.1 当前设计的限制
+### 12.3 Phase 1成功标准
+
+**功能标准：**
+- Agent能够连接Factorio服务器
+- 能够查询游戏状态（玩家位置、物品栏）
+- 能够扫描周围资源
+- 能够接收简单目标并生成计划（即使不能执行）
+
+**质量标准：**
+- Tool单元测试覆盖率>80%
+- RCON集成测试通过
+- 无明显内存泄漏或性能问题
+
+## 13. 风险和限制
+
+### 13.1 当前设计的限制
 
 - 仅支持单人游戏（一个agent控制一个玩家）
 - 不处理战斗和防御（超出A+B范围）
 - 依赖RCON，需要服务器支持
 - LLM调用有延迟和成本
+- 路径规划能力有限（简单绕行，复杂情况需玩家帮助）
+- 不支持复杂的工厂布局优化（Phase 1范围外）
 
-### 11.2 未来可扩展方向
+### 13.2 技术风险
+
+**LLM可靠性：**
+- 计划生成可能不稳定（格式错误、逻辑错误）
+- 缓解：严格的计划验证、重试机制、fallback到玩家帮助
+
+**RCON性能：**
+- 频繁查询可能导致延迟
+- 缓解：合理的缓存策略、批量查询优化
+
+**Factorio API限制：**
+- 某些操作可能无法通过Lua API实现
+- 缓解：Phase 1聚焦已验证可行的操作
+
+### 13.3 未来可扩展方向
 
 - 多agent协作
 - 视觉识别辅助决策
@@ -664,7 +903,24 @@ class ToolResult:
 - 扩展到完整工厂规划（电力、物流网络）
 - 从零到火箭的全流程支持
 
-## 12. 总结
+## 14. 术语表
+
+**Factorio游戏术语：**
+- **红瓶/自动化科技包（Automation Science Pack）** - 游戏中最基础的科技包，用于研究科技
+- **组装机（Assembling Machine）** - 自动化生产设备，可设置配方自动生产物品
+- **石炉（Stone Furnace）** - 基础冶炼设备，将矿石冶炼成板材
+- **传送带（Transport Belt）** - 物流设备，自动运输物品
+- **铁板（Iron Plate）** - 由铁矿石冶炼而成的基础材料
+- **铜板（Copper Plate）** - 由铜矿石冶炼而成的基础材料
+- **铁齿轮（Iron Gear Wheel）** - 由铁板制作的基础组件
+
+**技术术语：**
+- **RCON（Remote Console）** - Factorio的远程控制台协议，允许外部程序控制游戏
+- **Tool** - Agent可调用的操作单元，封装了特定的游戏交互功能
+- **Provider** - LLM服务提供商的抽象接口
+- **无状态（Stateless）** - Agent不持久化游戏状态，每次决策时重新查询
+
+## 15. 总结
 
 这个Factorio Agent的核心特点：
 
