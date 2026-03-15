@@ -538,7 +538,7 @@ rcon.print(game.json_to_string(resources))
 
 采用**无状态设计**：agent不持久化游戏状态，每次决策时通过tools按需查询RCON获取最新状态。
 
-### 7.2 数据模型
+### 9.2 数据模型
 
 **基础游戏状态（高频查询）：**
 ```python
@@ -591,7 +591,7 @@ class PowerStats:
     networks: list[PowerNetwork] # 电网列表
 ```
 
-### 7.3 状态查询流程
+### 9.3 状态查询流程
 
 ```python
 class FactorioAgent:
@@ -688,7 +688,7 @@ factorio_agent/
     └── cache.py            # 缓存工具（LRU缓存）
 ```
 
-### 8.2 核心类设计
+### 10.2 核心类设计
 
 **Agent核心类：**
 ```python
@@ -728,7 +728,7 @@ class FactorioAgent:
                 self.request_player_help(step, e)
 ```
 
-### 8.3 数据模型
+### 10.3 数据模型
 
 **执行计划：**
 ```python
